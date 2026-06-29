@@ -1,0 +1,452 @@
+import torch
+import torch.nn as nn
+import pytorch_lightning as pl
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+import random
+from models.audio_watermarking import AU_WM
+from utils.metrics_utils import refn_loss, extraction_loss, calculate_psnr, calculate_ber, calculate_ncc
+from utils.guided_attack import guided_attack
+from utils.attack_utils import (
+    low_pass_filter, high_pass_filter, band_pass_filter, add_white_noise,
+    apply_echo, quantization, shifting_attack, amplitude_normalization, mp3_compression_attack
+)
+
+class AudioWatermarkingModel(pl.LightningModule):
+    def __init__(self, learning_rate=1e-4, lamda1=1000, lamda2=1, scaling_factor=100):
+        """
+        Initializes the Audio Watermarking Model.
+
+        Args:
+            learning_rate (float): Learning rate for optimization.
+            lamda1 (int): Weight for watermark extraction loss.
+            lamda2 (int): Weight for PSNR preservation loss.
+            scaling_factor (float): Scaling factor for embedding.
+        """
+        super(AudioWatermarkingModel, self).__init__()
+        self.save_hyperparameters()
+        self.model = AU_WM()
+        self.lamda1 = lamda1
+        self.lamda2 = lamda2
+        self.scaling_factor = scaling_factor
+        self.criterion = nn.BCELoss()
+
+        # Dictionary of attacks for tracking BER
+        self.attack_list = {
+            "low_pass": low_pass_filter,
+            "high_pass": high_pass_filter,
+            "band_pass": band_pass_filter,
+            "white_noise": add_white_noise,
+            "echo": apply_echo,
+            "quantization": quantization,
+            "shifting": shifting_attack,
+            "amplitude_norm": amplitude_normalization,
+            "mp3_compression": mp3_compression_attack,
+        }
+
+    def forward(self, audio, watermark, apply_attack=False, attack_type=None):
+        """
+        Forward pass with optional attack simulation.
+
+        Args:
+            audio (torch.Tensor): Input audio tensor.
+            watermark (torch.Tensor): Watermark tensor.
+            apply_attack (bool): Whether to apply attacks.
+            attack_type (str): Specific attack to apply (None if no attack).
+
+        Returns:
+            Tuple[torch.Tensor, torch.Tensor]: Watermarked audio and extracted watermark.
+        """
+        audio = audio.to(self.device)
+        watermark = watermark.to(self.device)
+
+        # Generate watermarked audio
+        watermarked_audio, _ = self.model(audio, watermark, scaling_factor=self.scaling_factor)
+
+        # Apply attack if specified
+        if apply_attack and attack_type in self.attack_list:
+            attacked_audio = self.attack_list[attack_type](watermarked_audio.clone())
+            extracted_watermark = self.model.ext(attacked_audio)
+        else:
+            extracted_watermark = self.model.ext(watermarked_audio)
+
+        return watermarked_audio, extracted_watermark
+
+    def training_step(self, batch, batch_idx):
+        """
+        Training step with attack application and metric logging.
+        """
+        audio, watermark, _ = batch
+        audio = audio.to(self.device)
+        watermark = watermark.to(self.device)
+
+        # Apply guided attack before training
+        attack_type = random.choice(list(self.attack_list.keys()))
+        guided_audio = guided_attack(self.model, audio, watermark, attack_type=attack_type)
+        guided_watermarked_audio, guided_extracted_watermark = self(guided_audio, watermark, apply_attack=False)
+
+        # Compute BER for guided attack
+        binary_extracted_guided = (guided_extracted_watermark > 0.5).float()
+        guided_ber_val = calculate_ber(watermark, binary_extracted_guided)
+        self.log(f"guided_ber_{attack_type}", guided_ber_val, on_epoch=True, prog_bar=False)
+
+        # Apply random attack for normal training
+        attack_type = list(self.attack_list.keys())[self.current_epoch % len(self.attack_list)]
+        watermarked_audio, extracted_watermark = self(audio, watermark, apply_attack=True, attack_type=attack_type)
+
+        # Compute training losses
+        g2_loss = refn_loss(audio.squeeze(1), watermarked_audio.squeeze(1))
+        g1_loss = extraction_loss(watermark, extracted_watermark)
+        total_loss = self.lamda1 * g1_loss + self.lamda2 * g2_loss
+
+        # Compute metrics
+        binary_extracted = (extracted_watermark > 0.5).float()
+        psnr_val = calculate_psnr(audio.squeeze(1), watermarked_audio.squeeze(1))
+        ber_val = calculate_ber(watermark, binary_extracted)
+        ncc_val = calculate_ncc(watermark, binary_extracted)
+
+        # Log metrics
+        self.log(f"train_ber_{attack_type}", ber_val, on_epoch=True, prog_bar=False)
+        self.log("train_total_loss", total_loss, on_epoch=True, prog_bar=True)
+        self.log("train_g1_loss", g1_loss, on_epoch=True, prog_bar=True)
+        self.log("train_g2_loss", g2_loss, on_epoch=True, prog_bar=True)
+        self.log("train_psnr", psnr_val, on_epoch=True, prog_bar=True)
+        self.log("train_ber", ber_val, on_epoch=True, prog_bar=True)
+        self.log("train_ncc", ncc_val, on_epoch=True, prog_bar=True)
+
+        return total_loss
+
+    def validation_step(self, batch, batch_idx):
+        """
+        Validation step with attack application.
+        """
+        audio, watermark, _ = batch
+        audio = audio.to(self.device)
+        watermark = watermark.to(self.device)
+
+        # No attack during validation
+        # watermarked_audio, extracted_watermark = self(audio, watermark, apply_attack=False)
+        # Generate watermarked audio (before attack)
+        watermarked_audio, _ = self(audio, watermark, apply_attack=False)
+
+        # Apply a **random attack** from the list
+        attack_type = random.choice(list(self.attack_list.keys()))
+        attacked_audio = self.attack_list[attack_type](watermarked_audio.clone())
+        print(f"Original Watermarked Audio Shape: {attacked_audio.shape}")  # Debugging Tensor Size
+        extracted_watermark = self.model.ext(attacked_audio)
+
+        # Compute validation losses
+        g2_loss = refn_loss(audio.squeeze(1), watermarked_audio.squeeze(1))
+        g1_loss = extraction_loss(watermark, extracted_watermark)
+        total_loss = self.lamda1 * g1_loss + self.lamda2 * g2_loss
+
+        # Compute metrics
+        binary_extracted = (extracted_watermark > 0.5).float()
+        psnr_val = calculate_psnr(audio.squeeze(1), watermarked_audio.squeeze(1))
+        ber_val = calculate_ber(watermark, binary_extracted)
+        ncc_val = calculate_ncc(watermark, binary_extracted)
+
+        # Log validation metrics
+        self.log("val_total_loss", total_loss, on_epoch=True, prog_bar=True)
+        self.log("val_g1_loss", g1_loss, on_epoch=True, prog_bar=True)
+        self.log("val_g2_loss", g2_loss, on_epoch=True, prog_bar=True)
+        self.log("val_psnr", psnr_val, on_epoch=True, prog_bar=True)
+        self.log("val_ber", ber_val, on_epoch=True, prog_bar=True)
+        self.log("val_ncc", ncc_val, on_epoch=True, prog_bar=True)
+        self.log(f"val_ber_{attack_type}", ber_val, on_epoch=True, prog_bar=False)  # Log BER per attack
+
+        return {"watermarked_audio": watermarked_audio.detach().cpu()}
+
+    def configure_optimizers(self):
+        """
+        Configure optimizer and scheduler.
+        """
+        optimizer = AdamW(self.parameters(), lr=self.hparams.learning_rate)
+        scheduler = {
+            'scheduler': ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3),
+            'monitor': 'val_total_loss',
+            'interval': 'epoch',
+            'frequency': 1
+        }
+        return [optimizer], [scheduler]
+
+
+
+
+#################################################################################################################################################
+
+
+
+import torch
+import random
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.transforms import GaussianBlur
+import numpy as np
+from torch.nn import TransformerEncoder, TransformerEncoderLayer
+
+# Define the watermark generator model
+class DiffusionWM(nn.Module):
+    def __init__(self, watermark_size=36):
+        super(DiffusionWM, self).__init__()
+        self.watermark_size = watermark_size
+
+    def forward(self, batch_size, device="cpu"):
+        """
+        Generate a strict binary (0 or 1) watermark without randomness.
+
+        Args:
+            batch_size (int): Number of samples in the batch.
+            device (str): Device to run on ('cpu' or 'cuda').
+
+        Returns:
+            torch.Tensor: Binary watermark tensor of shape [batch_size, 36]
+        """
+        device = torch.device(device) if isinstance(device, str) else device
+
+        # 🔥 Generate a fixed pattern for watermark: Alternating 0s and 1s
+        pattern = torch.tensor([0, 1] * (self.watermark_size // 2), dtype=torch.float32, device=device)
+
+        # 🔥 Expand it for the batch size (Fix: Ensure batch_size is an integer)
+        if isinstance(batch_size, torch.Tensor):
+            batch_size = batch_size.shape[0] if isinstance(batch_size, torch.Tensor) else batch_size
+        watermark = pattern.repeat(batch_size, 1)  # ✅ Fixed
+
+        return watermark
+
+
+# Define the watermark upscaler model  
+class WatermarkUpscaler(nn.Module):
+    def __init__(self, watermark_size=36, audio_length=16000):
+        """
+        A simple linear upscaler to transform the watermark from [batch_size, watermark_size]
+        to [batch_size, audio_length].
+
+        Args:
+            watermark_size (int): The input watermark size (default=36).
+            audio_length (int): The target upscaled size (default=16000).
+        """
+        super(WatermarkUpscaler, self).__init__()
+        self.watermark_size = watermark_size
+        self.audio_length = audio_length
+
+        # Linear layer to upscale the watermark
+        self.fc = nn.Linear(watermark_size, audio_length)
+
+    def forward(self, watermark):
+        """
+        Forward pass to upscale the binary watermark.
+
+        Args:
+            watermark (torch.Tensor): Binary watermark tensor [batch_size, 36]
+
+        Returns:
+            torch.Tensor: Upscaled watermark [batch_size, 16000]
+        """
+        # Ensure model and input tensor are on the same device
+        device = next(self.parameters()).device
+        watermark = watermark.to(device)
+
+        print(f"🔍 Debug: Initial watermark shape = {watermark.shape}")
+
+        # Ensure the watermark is in the correct shape [batch_size, 36]
+        if watermark.dim() == 3:
+            watermark = watermark.squeeze(1)  # Remove unnecessary dimension if present
+
+        if watermark.shape[1] != self.watermark_size:
+            raise ValueError(f"❌ Shape mismatch! Expected [{watermark.size(0)}, {self.watermark_size}], but got {watermark.shape}")
+
+        print(f"✅ Debug: Reshaped watermark shape = {watermark.shape}")
+
+        # Apply linear transformation to upscale
+        upscaled_watermark = self.fc(watermark)  # [batch_size, 16000]
+
+        return upscaled_watermark
+
+
+# Define the watermark embedder model
+class DiffusionWatermark(nn.Module):
+    def __init__(self, timesteps=1000):
+        super(DiffusionWatermark, self).__init__()
+        self.timesteps = timesteps
+        self.unet = UNet()
+        self.upscaler = WatermarkUpscaler()
+
+        # 🔥 Increase scaling factor to boost watermark strength
+        self.scaling_factor = nn.Parameter(torch.tensor(8.0))
+
+    def forward(self, audio, watermark):
+        upscaled_watermark = self.upscaler(watermark) 
+        noise = torch.randn_like(audio)  
+        noisy_audio = audio + 0.01 * noise  
+        watermarked_audio = self.unet(noisy_audio, upscaled_watermark)  
+        return watermarked_audio * self.scaling_factor  # 🔥 Stronger watermarking
+
+
+# Define the Residual Block
+class ResidualBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1):
+        super(ResidualBlock, self).__init__()
+        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size, stride, padding)
+        self.bn1 = nn.BatchNorm1d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size, stride, padding)
+        self.bn2 = nn.BatchNorm1d(out_channels)
+
+        if in_channels != out_channels:
+            self.shortcut = nn.Conv1d(in_channels, out_channels, 1, stride)
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x):
+        shortcut = self.shortcut(x)
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.conv2(x)
+        x = self.bn2(x)
+        return self.relu(x + shortcut)
+    
+# Define the Squeeze-and-Excitation (SE) block
+class SEBlock(nn.Module):
+    def __init__(self, channels, reduction=16):
+        super(SEBlock, self).__init__()
+        self.global_avg_pool = nn.AdaptiveAvgPool1d(1)
+        self.fc1 = nn.Linear(channels, channels // reduction, bias=False)
+        self.relu = nn.ReLU(inplace=True)
+        self.fc2 = nn.Linear(channels // reduction, channels, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        batch, channels, _ = x.shape  # Ensure input is (batch, channels, time)
+
+        out = self.global_avg_pool(x)  # → [batch, channels, 1]
+        out = out.view(batch, channels)  # 🔥 Fix: Flatten to [batch, channels]
+
+        out = self.fc1(out)  # Now it will work correctly
+        out = self.relu(out)
+        out = self.fc2(out)
+        out = self.sigmoid(out).view(batch, channels, 1)  # 🔥 Reshape back for multiplication
+
+        return x * out  # Apply SE attention
+
+
+
+# `UNet` model for watermark embedding
+class UNet(nn.Module):
+    def __init__(self):
+        super(UNet, self).__init__()
+
+        # Encoder
+        self.encoder = nn.Sequential(
+            nn.Conv1d(1, 64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(64, 128, kernel_size=3, padding=1),
+            nn.ReLU()
+        )
+
+        # 1x1 Conv to fix channel mismatch issue
+        self.channel_fix = nn.Conv1d(129, 128, kernel_size=1)  
+
+        # Decoder
+        self.decoder = nn.Sequential(
+            nn.Conv1d(128, 64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(64, 1, kernel_size=3, padding=1)  # Ensure correct output channel size
+        )
+
+    def forward(self, noisy_audio, watermark):
+        """
+        Forward pass through the UNet model.
+
+        Args:
+            noisy_audio (torch.Tensor): Shape [batch_size, 1, 16000]
+            watermark (torch.Tensor): Shape [batch_size, 36] or [batch_size, 1, 36]
+
+        Returns:
+            torch.Tensor: Processed audio after watermark embedding
+        """
+
+        # Encode the noisy audio
+        x = self.encoder(noisy_audio)  # Shape: [batch_size, 128, 16000]
+        
+        # Ensure watermark has correct shape
+        if watermark.dim() == 2:  
+            watermark = watermark.unsqueeze(1)  # Convert [batch_size, 36] -> [batch_size, 1, 36]
+
+        # Upsample watermark to match audio length
+        watermark = F.interpolate(watermark, size=x.shape[-1], mode="linear", align_corners=False)
+
+        # Ensure correct shape before concatenation
+        if watermark.shape[1] != 1:
+            raise ValueError(f"❌ Incorrect watermark shape! Expected [batch_size, 1, {x.shape[-1]}], but got {watermark.shape}")
+
+        # Concatenation step (ensure correct channel alignment)
+        x = torch.cat((x, watermark), dim=1)  # Now shape: [batch_size, 129, 16000]
+
+        # Fix channel mismatch using 1x1 convolution
+        x = self.channel_fix(x)  # Convert [batch_size, 129, 16000] → [batch_size, 128, 16000]
+        
+        # Debug print to confirm shape
+        print(f"✅ Debug: After channel fix, input shape for UNet Decoder: {x.shape}")  # Should be [batch_size, 128, 16000]
+
+        # Decode back to clean audio
+        x = self.decoder(x)
+
+        return x
+
+# Define the watermark extractor model
+class TransformerWatermarkExtractor(nn.Module):
+    def __init__(self, input_dim=256, num_layers=6, nhead=8, output_size=36):
+        super(TransformerWatermarkExtractor, self).__init__()
+
+        self.embedding = nn.Linear(16000, input_dim)
+        self.pos_encoding = nn.Parameter(torch.randn(1, input_dim))
+
+        self.encoder_layer = nn.TransformerEncoderLayer(
+            d_model=input_dim, 
+            nhead=nhead, 
+            dim_feedforward=1024
+        )
+        self.transformer = nn.TransformerEncoder(self.encoder_layer, num_layers=num_layers)
+        # 🔥 Add Residual Connection
+        self.fc1 = nn.Linear(input_dim, 128)
+        self.fc2 = nn.Linear(128, output_size)
+        # 🔥 Add Attention Layer
+        self.attn = nn.MultiheadAttention(embed_dim=input_dim, num_heads=nhead)
+
+        self.fc = nn.Sequential(
+            nn.Linear(input_dim, output_size),
+            nn.Sigmoid()
+        )
+
+    def forward(self, watermarked_audio):
+        x = self.embedding(watermarked_audio)  
+        x = x + self.pos_encoding
+
+        x = self.transformer(x)  
+        x, _ = self.attn(x, x, x)  # 🔥 Apply attention
+        x = self.fc(x.mean(dim=1))  
+
+        return x
+
+
+
+# full model
+
+class DiffusionTransformerHybrid(nn.Module):
+    def __init__(self):
+        super(DiffusionTransformerHybrid, self).__init__()
+        self.watermark_generator = DiffusionWM()  # Generates 36-bit watermark
+        self.diffusion_embedder = DiffusionWatermark()  # Embeds watermark using diffusion
+        self.transformer_extractor = TransformerWatermarkExtractor(output_size=36)  # Extracts 36-bit watermark
+
+    def forward(self, audio, batch_size):
+        """
+        Full pipeline for audio watermarking.
+        """
+        watermark = self.watermark_generator(batch_size)  # Generate watermark
+        watermarked_audio = self.diffusion_embedder(audio, watermark)  # Embed watermark
+        extracted_watermark = self.transformer_extractor(watermarked_audio)  # Extract watermark
+        return watermarked_audio, extracted_watermark
+
